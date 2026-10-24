@@ -1,0 +1,15 @@
+services:
+  agent:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HEALER_STATE_DIR: /state
+      HEALER_STATE_VOLUME: ${HEALER_STATE_VOLUME:-healer-state}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - healer-state:/state
+
+volumes:
+  healer-state:
+    name: ${HEALER_STATE_VOLUME:-healer-state}

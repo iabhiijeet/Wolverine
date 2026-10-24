@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
-Status = Literal["investigating", "awaiting_approval", "approved", "published", "failed"]
+Status = Literal["investigating", "needs_test_command", "awaiting_approval", "approved", "published", "failed", "cancelled"]
 
 
 def now() -> str:

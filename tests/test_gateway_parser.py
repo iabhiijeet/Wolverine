@@ -30,6 +30,13 @@ class GatewayParserTest(unittest.TestCase):
         self.assertEqual(parse_command("Please show " + "a" * 32 + " and explain it."),
                          ("show", "a" * 32))
 
+    def test_retry_with_quoted_test_command(self):
+        self.assertEqual(parse_command('retry with test: "python -m pytest -q"'),
+                         ("retry", "python -m pytest -q"))
+        self.assertIsNone(parse_command("retry with test: npm test"))
+        self.assertEqual(parse_command('fix issue 12 in owner/repo with test: "npm test"'),
+                         ("fix", "owner/repo", 12, "npm test"))
+
 
 if __name__ == "__main__":
     unittest.main()

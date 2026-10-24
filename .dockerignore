@@ -1,0 +1,10 @@
+.git
+.env
+.venv
+.healer
+.python
+.tools
+.uv-cache
+*.egg-info
+__pycache__
+*.pyc

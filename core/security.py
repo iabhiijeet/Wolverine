@@ -6,14 +6,14 @@ import subprocess
 from pathlib import Path
 
 
-def validate_repo(repo: str, allowed: set[str]):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or repo not in allowed:
-        raise ValueError("Repository is not in HEALER_ALLOWED_REPOS")
+def validate_repo(repo: str):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise ValueError("Invalid GitHub repository name")
 
 
 def redact(text: str) -> str:
     text = re.sub(r"(?i)(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})", "[REDACTED]", text)
-    for key in ("GITHUB_TOKEN", "ASI_ONE_API_KEY", "AGENT_SEED_PHRASE"):
+    for key in ("HEALER_BOT_GITHUB_TOKEN", "GITHUB_TOKEN", "ASI_ONE_API_KEY", "AGENT_SEED_PHRASE"):
         secret = os.getenv(key, "")
         if secret:
             text = text.replace(secret, "[REDACTED]")
@@ -35,30 +35,42 @@ def git(repo: Path, *args: str) -> str:
     return command(["git", "-c", f"safe.directory={repo.resolve()}", *args], cwd=repo)
 
 
-def apply_patch(repo: Path, patch: str):
+def is_test_file(name: str) -> bool:
+    path = Path(name)
+    return (any(part.lower() in {"test", "tests", "__tests__", "spec", "specs"}
+                for part in path.parts[:-1]) or
+            path.name.lower().startswith("test_") or
+            path.name.lower().endswith("_test.py") or
+            bool(re.search(r"\.(?:test|spec)\.[^.]+$", path.name, re.I)))
+
+
+def patch_paths(patch: str) -> list[str]:
+    """Read the file pairs Git will apply, with or without diff --git headers."""
     if not patch or len(patch.encode()) > 100_000 or "\x00" in patch:
         raise ValueError("Patch is empty or too large")
-    # Unified diffs are valid without Git's optional `diff --git` headers.
-    # The model often returns this form; add the headers before the same path
-    # and tracked-file checks rather than rejecting a valid patch.
-    if "diff --git " not in patch:
-        patch = re.sub(
-            r"(?m)^--- a/(.+)\n\+\+\+ b/(.+)\n",
-            lambda match: f"diff --git a/{match[1]} b/{match[2]}\n{match[0]}",
-            patch,
-        )
-    paths = re.findall(r"^diff --git a/(.+) b/(.+)$", patch, re.M)
-    if not paths or len(paths) > 12 or len(paths) != patch.count("diff --git "):
+    pairs = re.findall(r"^--- a/([^\r\n]+)\r?\n\+\+\+ b/([^\r\n]+)\r?$", patch, re.M)
+    headers = re.findall(r"^diff --git a/([^\r\n]+) b/([^\r\n]+)\r?$", patch, re.M)
+    if (not pairs or len(pairs) > 12 or len(headers) != patch.count("diff --git ") or
+            (headers and headers != pairs)):
         raise ValueError("Expected a bounded git unified diff")
+    if any(before != after for before, after in pairs):
+        raise ValueError("Patch cannot rename files")
+    return [before for before, _ in pairs]
+
+
+def apply_patch(repo: Path, patch: str, allowed_files: set[str]):
+    paths = patch_paths(patch)
     tracked = set(git(repo, "ls-files", "-z").split("\x00"))
-    for before, after in paths:
-        if before != after or before not in tracked:
+    for before in paths:
+        if before not in tracked:
             raise ValueError("Only changes to existing tracked files are supported")
         path = Path(before)
         if path.is_absolute() or ".." in path.parts or any(p in {".git", ".github"} for p in path.parts):
             raise ValueError("Protected patch path")
         if (repo / path).is_symlink():
             raise ValueError("Symlink patch path")
+        if before not in allowed_files and not is_test_file(before):
+            raise ValueError("Patch path was not supplied to the model and is not a test file")
     if re.search(r"^(?:new file mode|deleted file mode|old mode|new mode|rename (?:from|to)|copy (?:from|to)|GIT binary patch)", patch, re.M):
         raise ValueError("File operations and binary patches are not supported")
     for args in (["git", "-c", f"safe.directory={repo.resolve()}", "apply", "--check", "-"],

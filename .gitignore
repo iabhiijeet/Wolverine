@@ -1,5 +1,10 @@
 .env
 .venv/
+.healer/
+self_healing_engineer.egg-info/
 __pycache__/
 *.pyc
-.healer/
+
+.tools/
+.python/
+.uv-cache/

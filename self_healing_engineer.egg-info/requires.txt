@@ -1,3 +1,0 @@
-openai<3,>=1.0
-uagents>=0.25.5
-uagents-core>=0.1

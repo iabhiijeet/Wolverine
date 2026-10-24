@@ -1,28 +1,31 @@
 """Issue -> failing regression -> fix -> passing tests -> approval -> PR."""
-import fcntl
+import hashlib
 import json
 import os
 import re
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Callable
+
+from filelock import FileLock, Timeout as FileLockTimeout
 
 from core.github import GitHub
+from core.detect import DetectionError, detect
 from core.llm import PatchPlanner
 from core.models import Run
-from core.sandbox import test
-from core.security import apply_patch, diff_hash, git, redact, validate_repo
+from core.sandbox import setup, test
+from core.security import apply_patch, diff_hash, git, is_test_file, patch_paths, redact, validate_repo
 from core.state import Store
 
 
-def allowed_repos() -> set[str]:
-    return {r.strip() for r in os.getenv("HEALER_ALLOWED_REPOS", "").split(",") if r.strip()}
+class RunCancelled(Exception):
+    pass
 
 
 @contextmanager
 def locked(directory: Path):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (directory / ".lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with FileLock(str(directory / ".lock")):
         yield
 
 
@@ -55,32 +58,75 @@ def context_files(repo: Path, issue: str) -> dict[str, str]:
 class Orchestrator:
     def __init__(self, store: Store, github: GitHub | None = None, planner: PatchPlanner | None = None):
         self.store = store
-        self.github = github or GitHub(os.environ.get("GITHUB_TOKEN", ""))
+        self.github = github or GitHub.from_env()
         self.planner = planner or PatchPlanner()
 
     def investigate(self, repo: str, issue: int, requester: str,
-                    test_command: list[str], image: str) -> Run:
-        validate_repo(repo, allowed_repos())
-        if issue <= 0 or not requester or not test_command or not image:
-            raise ValueError("Issue, requester, test command, and Docker image are required")
-        run = Run.new(repo, issue, requester, test_command, image)
-        self.store.save(run)
+                    test_command: list[str] | None = None, image: str | None = None,
+                    progress: Callable[[str, str], None] | None = None) -> Run:
+        if not requester:
+            raise ValueError("Requester is required")
+        sender_hash = hashlib.sha256(requester.encode()).hexdigest()
+        sender_lock = FileLock(str(self.store.root / f".sender-{sender_hash}.lock"))
+        try:
+            acquired = sender_lock.acquire(timeout=0)
+        except FileLockTimeout as exc:
+            raise ValueError("One investigation is already active for this sender") from exc
+        with acquired:
+            return self._investigate(repo, issue, requester, test_command, image, progress)
+
+    def _investigate(self, repo: str, issue: int, requester: str,
+                     test_command: list[str] | None, image: str | None,
+                     progress: Callable[[str, str], None] | None = None) -> Run:
+        validate_repo(repo)
+        if issue <= 0 or not requester:
+            raise ValueError("Issue and requester are required")
+        if test_command is None:
+            configured = os.getenv("HEALER_TEST_ARGV", "")
+            test_command = json.loads(configured) if configured else None
+        if image is None:
+            image = os.getenv("HEALER_DOCKER_IMAGE", "")
+        run = Run.new(repo, issue, requester, test_command or [], image or "")
+        try:
+            sender_limit = int(os.getenv("HEALER_MAX_RUNS_PER_SENDER_PER_DAY", "5"))
+            global_limit = int(os.getenv("HEALER_MAX_RUNS_PER_DAY_GLOBAL", "100"))
+        except ValueError as exc:
+            raise ValueError("Daily run limits must be positive integers") from exc
+        self.store.admit(run, sender_limit, global_limit)
         directory = self.store.directory(run.id)
+        def stage(message: str):
+            if (directory / ".cancel").exists():
+                raise RunCancelled("Run cancelled by requester")
+            if progress:
+                progress(run.id, message)
+
         with locked(directory):
             try:
+                stage("Reading the issue and repository")
+                repository = self.github.repository(repo)
                 details = self.github.issue(repo, issue)
                 description = (details["title"] + "\n" + (details.get("body") or ""))[:12000]
                 run.add("github:issue", "reported", redact(description))
-                branch = self.github.default_branch(repo)
+                branch = repository["default_branch"]
                 checkout = directory / "checkout"
                 self.github.clone(repo, checkout)
                 base_sha = self.github.branch_sha(repo, branch)
                 git(checkout, "checkout", "--detach", base_sha)
+                if (checkout / ".no-healer").exists():
+                    raise ValueError("Repository opted out with .no-healer")
+                plan = detect(checkout, repo, test_command, image)
+                run.test_command = plan.argv
+                run.docker_image = plan.image
                 run.base_sha = base_sha
                 (directory / "base_branch").write_text(branch)
                 files = context_files(checkout, description)
+                stage("Installing dependencies")
+                setup_code, setup_output = setup(checkout, plan)
+                if setup_code:
+                    raise ValueError(f"Dependency setup failed (exit {setup_code}): {setup_output}")
                 clean_hash = diff_hash(checkout)
-                clean_code, clean_output = test(checkout, image, test_command)
+                stage("Running baseline tests")
+                clean_code, clean_output = test(checkout, plan.image, plan.argv, plan=plan)
                 if diff_hash(checkout) != clean_hash:
                     raise ValueError("Baseline tests modified tracked files")
                 if git(checkout, "rev-parse", "HEAD").strip() != base_sha:
@@ -92,12 +138,12 @@ class Orchestrator:
                 regression = self.planner.propose(
                     "Add a minimal regression test that fails for the issue. Change test files only.",
                     description, files)
-                if not all("test" in p.lower() or "spec" in p.lower() for p in
-                           re.findall(r"^diff --git a/(.+) b/", regression["patch"], re.M)):
+                if not all(is_test_file(path) for path in patch_paths(regression["patch"])):
                     raise ValueError("Regression patch must modify test files only")
-                apply_patch(checkout, regression["patch"])
+                apply_patch(checkout, regression["patch"], set(files))
                 before_tests = diff_hash(checkout)
-                code, output = test(checkout, image, test_command)
+                stage("Checking the regression test")
+                code, output = test(checkout, plan.image, plan.argv, plan=plan)
                 if diff_hash(checkout) != before_tests:
                     raise ValueError("Tests modified tracked files")
                 if git(checkout, "rev-parse", "HEAD").strip() != base_sha:
@@ -106,14 +152,17 @@ class Orchestrator:
                 self.store.save(run)
                 if code == 0 or code == 124 or code == 125:
                     raise ValueError("Regression did not produce a usable failing test")
+                fix_files = context_files(checkout, description)
+                stage("Preparing a fix")
                 fix = self.planner.propose(
                     "Fix the defect without changing the regression test. Cite observed evidence e3 in reason.",
-                    description, context_files(checkout, description), f"e3: {output}")
-                apply_patch(checkout, fix["patch"])
+                    description, fix_files, f"e3: {output}")
+                apply_patch(checkout, fix["patch"], set(fix_files))
                 if not re.search(r"\be3\b", fix["reason"]):
                     raise ValueError("Root-cause explanation must cite observed evidence e3")
                 before_tests = diff_hash(checkout)
-                code, output = test(checkout, image, test_command)
+                stage("Verifying the fix")
+                code, output = test(checkout, plan.image, plan.argv, plan=plan)
                 if diff_hash(checkout) != before_tests:
                     raise ValueError("Tests modified tracked files")
                 if git(checkout, "rev-parse", "HEAD").strip() != base_sha:
@@ -124,10 +173,37 @@ class Orchestrator:
                 git(checkout, "diff", "--check")
                 run.summary = redact(fix["reason"][:3000])
                 run.diff_hash = diff_hash(checkout)
+                stage("Finishing the proposal")
                 run.status = "awaiting_approval"
+            except RunCancelled as exc:
+                run.status = "cancelled"
+                run.error = str(exc)
+            except DetectionError as exc:
+                run.status = "needs_test_command"
+                run.error = redact(str(exc))[:1000]
             except Exception as exc:
                 run.status = "failed"
                 run.error = redact(str(exc))[:1000]
+            if (directory / ".cancel").exists():
+                run.status = "cancelled"
+                run.error = "Run cancelled by requester"
+            self.store.save(run)
+        return run
+
+    def cancel(self, run_id: str, actor: str) -> Run:
+        run = self.store.load_for_sender(run_id, actor)
+        if run.status in {"published", "approved"}:
+            raise ValueError("This run has already been approved or published")
+        directory = self.store.directory(run_id)
+        (directory / ".cancel").touch()
+        if run.status == "investigating":
+            return run
+        with locked(directory):
+            run = self.store.load_for_sender(run_id, actor)
+            if run.status in {"published", "approved"}:
+                raise ValueError("This run has already been approved or published")
+            run.status = "cancelled"
+            run.error = "Run cancelled by requester"
             self.store.save(run)
         return run
 
@@ -135,11 +211,14 @@ class Orchestrator:
         directory = self.store.directory(run_id)
         with locked(directory):
             run = self.store.load(run_id)
+            if (directory / ".cancel").exists():
+                raise ValueError("Run was cancelled")
             if run.status not in {"awaiting_approval", "approved"}:
                 raise ValueError("Run is not awaiting approval")
             if actor != run.requester or expected_hash != run.diff_hash:
                 raise ValueError("Approval identity or diff hash does not match")
-            validate_repo(run.repo, allowed_repos())
+            validate_repo(run.repo)
+            self.github.repository(run.repo)
             checkout = directory / "checkout"
             if run.head_sha:
                 if git(checkout, "rev-parse", "HEAD").strip() != run.head_sha or git(checkout, "diff", "HEAD", "--"):
@@ -155,6 +234,7 @@ class Orchestrator:
             base = (directory / "base_branch").read_text().strip()
             if self.github.branch_sha(run.repo, base) != run.base_sha:
                 raise ValueError("Default branch moved; rerun investigation")
+            fork = self.github.ensure_fork(run.repo, base)
             if not run.head_sha:
                 git(checkout, "config", "user.name", "Self-Healing Agent")
                 git(checkout, "config", "user.email", "self-healing-agent@users.noreply.github.com")
@@ -162,14 +242,16 @@ class Orchestrator:
                 git(checkout, "commit", "-m", f"fix: resolve issue #{run.issue}")
                 run.head_sha = git(checkout, "rev-parse", "HEAD").strip()
                 self.store.save(run)
-            self.github.push(checkout, branch)
+            self.github.push(checkout, fork, branch)
             existing = self.github.existing_pr(run.repo, branch)
             if existing:
                 run.pr_url = existing
                 run.status = "published"
                 self.store.save(run)
                 return run
-            report = (f"Closes #{run.issue}\n\n{run.summary}\n\n"
+            report = (f"Closes #{run.issue}\n\n"
+                      "AI-generated fix requested via Agentverse chat.\n\n"
+                      f"{run.summary}\n\n"
                       f"Verification: regression failed before the fix and configured tests passed after.\n"
                       f"Approved by {actor}; diff SHA-256: `{run.diff_hash}`.\n\nEvidence:\n" +
                       "\n".join(f"- {e.id} ({e.trust}, {e.source}): {e.content[:300].replace(chr(10), ' ')}"
